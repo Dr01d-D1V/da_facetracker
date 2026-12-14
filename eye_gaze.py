@@ -189,7 +189,7 @@ def main():
     )
 
     # cap = cv2.VideoCapture(CAM_INDEX, cv2.CAP_V4L2) # USB Webcam
-    cap = cv2.VideoCapture("http://10.191.205.100:4747/video", cv2.CAP_FFMPEG)  # DroidCam path to my phone camera
+    cap = cv2.VideoCapture("http://10.131.222.108:4747/video", cv2.CAP_FFMPEG)  # DroidCam path to my phone camera
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_WIDTH)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_HEIGHT)
