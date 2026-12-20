@@ -10,6 +10,7 @@ Needs face_landmarker.task at MODEL_PATH.
 import math
 import socket
 import time
+import urllib.request
 from pathlib import Path
 from collections import deque
 
@@ -17,8 +18,10 @@ import numpy as np
 
 # ------------------------------------------------------------------ settings
 MODEL_PATH = Path("/home/div/.cache/huggingface/hub/face_landmarker.task")
+
 CAM_INDEX = 0
-CAM_WIDTH, CAM_HEIGHT = 640, 480
+# CAM_WIDTH, CAM_HEIGHT = 640, 480
+CAM_WIDTH, CAM_HEIGHT = 1280, 720
 
 HFOV_DEG = 60.0                  # webcam horizontal field of view; tune so Z matches a ruler
 IRIS_DIAMETER_MM = 11.7          # human average, used as the metric ruler
@@ -30,8 +33,11 @@ BEAM_PX = 220.0                  # drawn beam length per unit of gaze deviation 
 # ---- blinks. A blink is detected when the blink score is high OR rises quickly above its own baseline
 # (looking down also raises the score a little, so a fixed low threshold would drop those frames).
 BLINK_START = 0.5                # absolute blink score that always counts as a blink
+BLINK_HARD_RISE = 0.2
 BLINK_RISE = 0.15                # rise above the recent baseline that counts as a blink starting
 BLINK_END_MARGIN = 0.08          # blink is over when the score is back within this of the baseline
+BLINK_SOFT_MAX_S = 0.15
+BLINK_MAX_S = 0.4
 BLINK_HOLDOFF_S = 0.20           # frames are discarded this long after the eyelids reopen
 
 # How much of the head's turn/tilt is used to place the eyeball centre (0 = ignore, 1 = fully).
@@ -49,8 +55,16 @@ SCREEN_H_MM = 195.0              # visible height of the display
 CAM_TO_SCREEN_TOP_MM = 6.0      # distance from the webcam down to the top edge of the picture
 CANVAS_W, CANVAS_H = 1280, 720   # size of the drawing canvas; coordinates are normalised 0..1 so any size works
 FULLSCREEN = True                # set False and maximise the window yourself if fullscreen misbehaves
-CAL_GRID_X = (0.06, 0.28, 0.5, 0.72, 0.94) # calibration dot columns (fractions of screen width)
-CAL_GRID_Y = (0.08, 0.5, 0.92)     # calibration dot rows (fractions of the screen height)
+
+# CAL_GRID_X = (0.06, 0.28, 0.5, 0.72, 0.94) # calibration dot columns (fractions of screen width)
+# CAL_GRID_Y = (0.08, 0.5, 0.92)     # calibration dot rows (fractions of the screen height)
+# 20 dots (4 x 5), about 44 s
+CAL_GRID_X = (0.06, 0.35, 0.65, 0.94)
+CAL_GRID_Y = (0.08, 0.29, 0.50, 0.71, 0.92)
+# 25 dots (5 x 5), about 55 s
+# CAL_GRID_X = (0.06, 0.28, 0.50, 0.72, 0.94)
+# CAL_GRID_Y = (0.08, 0.29, 0.50, 0.71, 0.92)
+
 CAL_PASSES = 1                   # 2 = every dot twice (second pass in reverse order); slower, steadier
 CAL_SETTLE_S = 0.9               # time to find the dot before samples are taken
 CAL_COLLECT_S = 1.0              # time spent collecting samples per dot
@@ -74,9 +88,9 @@ SEND_UDP = False                 # send "u,v" (0..1) to another program, for exa
 UDP_ADDR = ("127.0.0.1", 5005)
 
 FILTER_MIN_CUTOFF = 1.0          # landmark smoothing, Hz: lower = steadier at rest, more lag
-FILTER_BETA = 0.02
+FILTER_BETA = 0.07
 GAZE_MIN_CUTOFF = 1.2            # gaze direction smoothing (unit vectors, so beta is larger)
-GAZE_BETA = 1.5
+GAZE_BETA = 1.0
 
 # ------------------------------------------------------------------ landmarks
 EYES = (
@@ -249,26 +263,37 @@ def head_features(R, head_position_mm: list):
 class BlinkGate:
     """Tells the main loop which frames to throw away because of a blink.
 
-    The blink score also creeps up a little when you look down, so the gate compares it with its own
-    recent baseline instead of using only a fixed low threshold. Frames stay discarded for a short
-    hold-off after the eyelids reopen, because the iris landmarks are wrong for a few frames then.
+    A blink is short: the score shoots up, then falls back. A quick glance downward also raises the
+    score, but it stays up. So a small rise is only treated as a blink for a very short time, and a
+    stuck gate is impossible: whatever happens, frames are never discarded for longer than BLINK_MAX_S.
+    When a rise turns out to be an eye movement, the baseline moves to the new level.
     """
 
     def __init__(self):
         self.closed = False
+        self.hard = False
+        self.t_start = 0.0
         self.until = 0.0
         self.baseline = 0.1
 
     def update(self, score, now):
         if self.closed:
-            if score < min(0.4, self.baseline + BLINK_END_MARGIN):
+            if score > BLINK_START and score > self.baseline + BLINK_HARD_RISE:
+                self.hard = True
+            age = now - self.t_start
+            if score < self.baseline + BLINK_END_MARGIN:             # eyelids are back: a real blink
                 self.closed = False
                 self.until = now + BLINK_HOLDOFF_S
-        elif score > BLINK_START or score > self.baseline + BLINK_RISE:
-            self.closed = True
+            elif (not self.hard and age > BLINK_SOFT_MAX_S) or age > BLINK_MAX_S:
+                self.closed = False                                    # it was an eye movement: stop discarding
+                self.baseline = score
+        elif score > BLINK_START and score > self.baseline + BLINK_HARD_RISE:
+            self.closed, self.hard, self.t_start = True, True, now
+        elif score > self.baseline + BLINK_RISE:
+            self.closed, self.hard, self.t_start = True, False, now
         elif now >= self.until:
-            self.baseline += 0.05 * (score - self.baseline)     # slow follower of the open-eye score
-        return self.closed or now < self.until 
+            self.baseline += 0.05 * (score - self.baseline)
+        return self.closed or now < self.until                          # True = discard this frame
 
 class MedianBuffer:
     """Median of the last few points, applied per coordinate. Remove one or two frame flicks"""
@@ -276,7 +301,7 @@ class MedianBuffer:
     def __init__(self, n):
         self.buf = deque(maxlen=max(1, n))
 
-    def puch(self, p):
+    def push(self, p):
         self.buf.append(np.asarray(p, dtype=np.float64))
         return np.median(np.array(self.buf), axis=0)
 
@@ -469,7 +494,6 @@ def render_canvas(cv2, mode, target, phase, progress, uv, raw_uv, calib, info):
         label = "calibrated" if mode == "mapped" else "no calibration (press k)"
         cv2.putText(img, f"gaze map: {label}  {info}", (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (220, 220, 220), 2)
     return img
-
 
 # ------------------------------------------------------------------ main loop
 def main():
